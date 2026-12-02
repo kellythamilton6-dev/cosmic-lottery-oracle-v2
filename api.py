@@ -25,21 +25,48 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 logger = logging.getLogger("sync")
 
 SUPABASE_JWT_SECRET = os.environ.get("SUPABASE_JWT_SECRET")
+# The Supabase project that issues logins. Public (the frontend uses the same URL).
+# Tokens are only trusted if they were issued by THIS project, so the URL comes
+# from config, never from the token itself.
+SUPABASE_URL = (os.environ.get("SUPABASE_URL") or "https://vmplhxxuzsquzuprdkdm.supabase.co").rstrip("/")
+SUPABASE_ISSUER = f"{SUPABASE_URL}/auth/v1"
+# Public keys for asymmetric (ES256/RS256) Supabase tokens, fetched from the
+# project and cached for 10 minutes. certifi's CA bundle so the HTTPS fetch works
+# the same everywhere (some Python installs ship without system certificates).
+import ssl as _ssl, certifi as _certifi
+_supabase_jwks = jwt.PyJWKClient(f"{SUPABASE_ISSUER}/.well-known/jwks.json", cache_jwk_set=True, lifespan=600,
+                                 ssl_context=_ssl.create_default_context(cafile=_certifi.where()))
 stripe.api_key = os.environ.get("STRIPE_SECRET_KEY", "")
 STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
 STRIPE_PRO_PRICE_ID = os.environ.get("STRIPE_PRO_PRICE_ID", "")
 FRONTEND_URL = os.environ.get("FRONTEND_URL", "https://cosmiclotteryoracle.com")
 
 def get_user_id(authorization: Optional[str] = Header(None)) -> str:
+    """The signed-in user's id, from a VERIFIED Supabase access token.
+
+    The token's signature, expiry, audience and issuer are all checked. Supabase
+    signs with either an asymmetric key (ES256/RS256 -- checked against the
+    project's published public keys) or, on older projects, the shared JWT
+    secret (HS256). Which one is decided by the token's header, but each branch
+    uses only its own key type, so a token can't pass by naming a different
+    algorithm. (This used to decode tokens WITHOUT checking the signature, so
+    anyone could make up a token for any user id.)"""
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing bearer token")
     token = authorization.split(" ", 1)[1]
     try:
-        payload = jwt.decode(token, options={"verify_signature": False})
-        user_id = payload.get("sub")
-        if not user_id:
-            raise HTTPException(status_code=401, detail="No user ID in token")
-        return user_id
+        alg = jwt.get_unverified_header(token).get("alg")
+        if alg in ("ES256", "RS256"):
+            key = _supabase_jwks.get_signing_key_from_jwt(token).key
+        elif alg == "HS256" and SUPABASE_JWT_SECRET:
+            key = SUPABASE_JWT_SECRET
+        else:
+            raise HTTPException(status_code=401, detail="Unsupported token")
+        payload = jwt.decode(token, key, algorithms=[alg], audience="authenticated",
+                             issuer=SUPABASE_ISSUER, options={"require": ["exp", "sub", "aud", "iss"]})
+        return payload["sub"]
+    except jwt.PyJWKClientConnectionError:
+        raise HTTPException(status_code=503, detail="Couldn't reach the login service to check your sign-in. Try again shortly.")
     except jwt.PyJWTError as e:
         raise HTTPException(status_code=401, detail=f"Invalid token: {e}")
 

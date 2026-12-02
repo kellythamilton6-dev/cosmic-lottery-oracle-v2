@@ -14,4 +14,7 @@ pandas==3.0.5
 ephem==4.2.1
 pytz==2026.3.post1
 pyjwt==2.13.0
+# Lets pyjwt verify Supabase's ES256 login tokens. 48.0.1 is the newest with prebuilt
+# wheels for both Railway (Linux, Python 3.12) and Intel Macs.
+cryptography==48.0.1
 stripe==16.0.0
